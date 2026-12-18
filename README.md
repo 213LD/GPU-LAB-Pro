@@ -88,7 +88,7 @@
 
 ### 普通玩家（免安装单文件版）
 
-1. 前往 [**GitHub Releases 页面**](https://github.com/213LD/GPU-LAB-Pro/releases/latest) 下载最新便携版单文件 **`GPU-LAB-Pro-2.0.0.exe`**。
+1. 前往 [**GitHub Releases 页面**](https://github.com/213LD/GPU-LAB-Pro/releases/latest) 下载最新便携版单文件 **`GPU-LAB-Pro-2.1.0.exe`**。
 2. 双击直接运行即可（无需安装 Node.js 或额外运行库）。
 3. 如需执行 `bcdedit` 安全模式配置、本地驱动安装或注册表优化，请右键「**以管理员身份运行**」或在系统弹出 UAC 提示时点击确认。
 
@@ -108,7 +108,7 @@ npm install
 # 3. 开发模式（Vite 热重载 + Electron 窗口）
 npm run dev
 
-# 4. 或直接构建并打包单个便携 .exe（输出到 release/GPU-LAB-Pro-2.0.0.exe）
+# 4. 或直接构建并打包单个便携 .exe（输出到 release/GPU-LAB-Pro-2.1.0.exe）
 $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder-binaries/"
 $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 npm run pack:exe

@@ -1,6 +1,6 @@
 {
   "name": "gpu-lab-pro",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "GPU LAB Pro — 多厂商显卡驱动、DDU清理、控制中心与着色器缓存调试工作台",
   "main": "dist-electron/main.js",
   "author": "GPU LAB Community",

@@ -273,7 +273,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <BookOpen className="w-3.5 h-3.5 accent-text" />
             <span>清理后必读指南 ↗</span>
           </button>
-          <span className="text-[10px] font-mono text-zinc-600 px-1.5">V2.0</span>
+          <span className="text-[10px] font-mono text-zinc-600 px-1.5">V2.1</span>
         </div>
       </div>
     </aside>

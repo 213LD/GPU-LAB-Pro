@@ -24,7 +24,7 @@
 | 模块 | 核心能力 |
 | :--- | :--- |
 | **🖥️ 多厂商智能识别与可动显卡模型** | 基于 WMI + 注册表 `HardwareInformation.qwMemorySize` 精准读取 64 位显存（杜绝 8GB/16GB+ 大显存溢出误报），自动分离物理显卡与 Parsec/GameViewer 等虚拟显示适配器；支持 **NVIDIA / AMD / Intel** 主题色自动切换，并提供多叶风扇转速联动、悬停加速测试与硬件详细规格浮层。 |
-| **📥 驱动下载 · 更新 · 版本回退** | **NVIDIA** 直连官方型号库与驱动接口（支持 Game Ready / Studio 筛选与手动换卡查询）；**AMD** 内置经校验的 Adrenalin WHQL 直链目录；**Intel** 提供 Arc/Iris Xe 目录与官方入口；支持实时限速/进度条下载托盘，以及基于 `pnputil` 的本地 Windows 驱动存储库重新部署与设备管理器回退。 |
+| **📥 驱动下载 · 更新 · 版本回退** | **NVIDIA** 直连官方型号库与驱动接口（支持 Game Ready / Studio 筛选与手动换卡查询）；**AMD** 实时解析 amd.com 产品库与历史驱动页（独显按型号、核显按 CPU 自动匹配对应安装包）；**Intel** 实时读取官方「驱动对照表」并按显卡 / CPU 代数选择驱动包；三家均支持手动切换型号，所有版本与直链都来自官网，不内置离线目录；每个版本均可一键「浏览器下载」作为备用通道；支持实时限速/进度条下载托盘，以及基于 `pnputil` 的本地 Windows 驱动存储库重新部署与设备管理器回退。 |
 | **🧹 DDU 洁净卸载与安全模式中心** | 自动探测 Wagnardsoft 官方最新版 DDU，支持**一键下载并静默自解压**，也支持**手动绑定本地 DDU 目录**；实时检测系统是否运行在安全模式，支持**一键配置 `bcdedit` 重启进入安全模式**与安全模式下**一键恢复正常启动**；若系统受限无法自动配置，自动提供分步手动引导及 `ms-settings:recovery` / `msconfig` 快捷入口。 |
 | **🎛️ 厂商专属工具集 & 系统图形排障** | **NVIDIA**：`nvidia-smi` 实时温度/负载/风扇/显存/功耗/频率遥测、微软商店一键补装经典 NVIDIA 控制面板、一键启动/卸载，以及 NVIDIA App 启动/下载；<br>**AMD**：Adrenalin 控制中心检测启动、官方 AMD Cleanup Utility 一键下载运行；<br>**Intel**：Graphics Software / Arc Control / IGCC 检测启动与商店安装；<br>**通用优化**：Windows **HAGS（硬件加速 GPU 计划）**与 **MPO（多平面叠加防黑屏闪屏）** 开关及 `dxdiag` / `devmgmt` 快捷入口。 |
 | **🔥 着色器缓存扫描与深度清理** | 自动扫描 DirectX（`D3DSCache`）、NVIDIA（`DXCache` / `GLCache` / `ComputeCache` / `NV_Cache`）、AMD（`DxCache` / `GLCache` / `VkCache`）与 Intel（`ShaderCache`）共 9 个核心目录，支持逐项打开资源管理器、勾选局部清理或一键全清（安全跳过占用文件不崩溃），并在清理后弹出「两步必做操作指南」。 |
@@ -115,6 +115,9 @@ npm run pack:exe
 
 # 5. 运行无损只读后端自检（检测 GPU / 官方驱动接口 / DDU / 缓存扫描）
 npm run verify:services
+
+# 6. 校验三家驱动目录：型号匹配是否正确、最新下载直链是否可达（在 Electron 内运行，仅请求首字节；加 -- --all 检查全部直链）
+npm run verify:catalog
 ```
 
 也可以直接双击仓库根目录的 [`启动 GPU LAB.bat`](启动%20GPU%20LAB.bat) 一键构建并启动应用。

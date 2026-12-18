@@ -303,7 +303,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                 <span className="text-zinc-300">{driverRange}</span>
                 <span className="text-zinc-600">·</span>
                 <span className="accent-text">
-                  {driverCatalog?.source === 'live-api' ? '官方实时接口直连' : '官方直链目录'}
+                  {driverCatalog?.source === 'live-api' ? '官方实时接口直连' : '官网实时解析'}
                 </span>
               </div>
             </div>

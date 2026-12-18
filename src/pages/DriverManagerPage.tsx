@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   ExternalLink,
+  Globe,
   Search,
   RefreshCw,
   CheckCircle2,
@@ -57,6 +58,13 @@ export const DriverManagerPage: React.FC<DriverManagerPageProps> = ({
   const [search, setSearch] = useState('');
   const [selectedSeriesId, setSelectedSeriesId] = useState<string>('');
   const [selectedProductId, setSelectedProductId] = useState<string>('');
+
+  // A manual model pick belongs to the GPU it was made for; drop it when another GPU is selected
+  // so its ids are not sent to a different vendor's catalog.
+  useEffect(() => {
+    setSelectedSeriesId('');
+    setSelectedProductId('');
+  }, [activeGpu?.id]);
 
   const effectiveSeriesId = selectedSeriesId || catalog?.matchedSeriesId || '';
   const effectiveProductId = selectedProductId || catalog?.matchedProductId || '';
@@ -203,38 +211,50 @@ export const DriverManagerPage: React.FC<DriverManagerPageProps> = ({
               )}
             </div>
 
-            {/* Optional NVIDIA manual model picker */}
-            {activeGpu?.vendor === 'nvidia' && catalog?.seriesList && catalog.seriesList.length > 0 && (
+            {/* Manual model picker, filled from the vendor's official product list */}
+            {catalog?.seriesList && catalog.seriesList.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06] text-xs">
                 <span className="text-zinc-500">手动切换查询型号：</span>
-                <select
-                  value={effectiveSeriesId}
-                  onChange={(e) => {
-                    const sid = e.target.value;
-                    setSelectedSeriesId(sid);
-                    const firstProd = catalog.productList?.find((p) => p.parentId === sid);
-                    if (firstProd) {
-                      setSelectedProductId(firstProd.id);
-                      onReloadCatalog(sid, firstProd.id);
-                    }
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 text-zinc-200 outline-none"
-                >
-                  {catalog.seriesList.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
+                {catalog.seriesList.length > 1 && (
+                  <select
+                    value={effectiveSeriesId}
+                    onChange={(e) => {
+                      const sid = e.target.value;
+                      setSelectedSeriesId(sid);
+                      const firstProd = catalog.productList?.find((p) => p.parentId === sid);
+                      if (firstProd) {
+                        setSelectedProductId(firstProd.id);
+                        onReloadCatalog(sid, firstProd.id);
+                      }
+                    }}
+                    className="max-w-[280px] px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 text-zinc-200 outline-none"
+                  >
+                    {!effectiveSeriesId && (
+                      <option value="" disabled>
+                        请选择系列
+                      </option>
+                    )}
+                    {catalog.seriesList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <select
                   value={effectiveProductId}
                   onChange={(e) => {
                     const pid = e.target.value;
                     setSelectedProductId(pid);
-                    onReloadCatalog(effectiveSeriesId, pid);
+                    onReloadCatalog(effectiveSeriesId || undefined, pid);
                   }}
-                  className="px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 text-zinc-200 outline-none"
+                  className="max-w-[320px] px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 text-zinc-200 outline-none"
                 >
+                  {!effectiveProductId && (
+                    <option value="" disabled>
+                      请选择型号
+                    </option>
+                  )}
                   {filteredProducts.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
@@ -322,6 +342,15 @@ export const DriverManagerPage: React.FC<DriverManagerPageProps> = ({
                           发行说明
                         </button>
                       )}
+
+                      <button
+                        onClick={() => window.gpuLab.openExternal(drv.downloadUrl)}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-300 transition"
+                        title="用系统默认浏览器直接打开此版本的下载链接（应用内下载失败时使用）"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>浏览器下载</span>
+                      </button>
 
                       {done ? (
                         <>

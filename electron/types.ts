@@ -80,7 +80,7 @@ export interface DriverCatalogResult {
   seriesList?: DriverSeriesOption[];
   productList?: DriverProductOption[];
   officialPageUrl: string;
-  source: 'live-api' | 'verified-catalog';
+  source: 'live-api' | 'official-site';
   warning?: string;
 }
 

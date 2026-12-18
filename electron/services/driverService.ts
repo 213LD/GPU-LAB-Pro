@@ -1,25 +1,24 @@
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import http from 'http';
 import https from 'https';
 import { URL } from 'url';
 import {
   ActionResult,
   DriverCatalogResult,
-  DriverItem,
-  DriverProductOption,
-  DriverRelation,
-  DriverSeriesOption,
   DownloadTask,
   GpuVendor,
   LocalDriverStoreItem,
 } from '../types';
 import { ensureDir, loadConfig } from './configService';
 import { isProcessAdmin, runCommandSimple, runPowerShell } from './psRunner';
+import { AMD_OFFICIAL_PAGE, getAmdCatalog } from './catalog/amdCatalog';
+import { DEFAULT_UA } from './catalog/http';
+import { INTEL_DRIVER_INDEX_URL, getIntelCatalog } from './catalog/intelCatalog';
+import { NVIDIA_OFFICIAL_PAGE, getNvidiaCatalog } from './catalog/nvidiaCatalog';
 
-const DEFAULT_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+export { httpGetText } from './catalog/http';
+export { compareVersions } from './catalog/common';
 
 interface ActiveDownloadHandle {
   task: DownloadTask;
@@ -29,473 +28,105 @@ interface ActiveDownloadHandle {
 const activeDownloads = new Map<string, ActiveDownloadHandle>();
 const recentDownloads = new Map<string, DownloadTask>();
 
-let nvidiaCatalogCache: {
-  fetchedAt: number;
-  series: DriverSeriesOption[];
-  products: DriverProductOption[];
-} | null = null;
+const VENDOR_SOURCES = {
+  nvidia: { label: 'NVIDIA', officialPageUrl: NVIDIA_OFFICIAL_PAGE, source: 'live-api' },
+  amd: { label: 'AMD', officialPageUrl: AMD_OFFICIAL_PAGE, source: 'official-site' },
+  intel: { label: 'Intel', officialPageUrl: INTEL_DRIVER_INDEX_URL, source: 'official-site' },
+} as const;
 
-export function httpGetText(urlStr: string, headers: Record<string, string> = {}, timeoutMs = 12000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const requestUrl = (target: string, redirectsLeft: number) => {
-      const parsed = new URL(target);
-      const client = parsed.protocol === 'https:' ? https : http;
-      const req = client.request(
-        parsed,
-        {
-          method: 'GET',
-          headers: {
-            'User-Agent': DEFAULT_UA,
-            Accept: 'text/html,application/json,application/xml;q=0.9,*/*;q=0.8',
-            ...headers,
-          },
-          timeout: timeoutMs,
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
-            const nextUrl = new URL(res.headers.location, parsed).toString();
-            res.resume();
-            requestUrl(nextUrl, redirectsLeft - 1);
-            return;
-          }
-          if (status < 200 || status >= 400) {
-            res.resume();
-            reject(new Error(`HTTP ${status} from ${parsed.hostname}`));
-            return;
-          }
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-          res.on('error', reject);
-        }
-      );
-      req.on('timeout', () => {
-        req.destroy(new Error(`Request timeout (${timeoutMs}ms)`));
-      });
-      req.on('error', reject);
-      req.end();
-    };
-    requestUrl(urlStr, 5);
-  });
-}
-
-export function compareVersions(a: string, b: string): number {
-  const clean = (v: string) =>
-    (v || '')
-      .replace(/[^\d.]/g, '')
-      .split('.')
-      .filter(Boolean)
-      .map((n) => parseInt(n, 10));
-
-  const pa = clean(a);
-  const pb = clean(b);
-  if (pa.length === 0 || pb.length === 0) return 0;
-
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const va = pa[i] ?? 0;
-    const vb = pb[i] ?? 0;
-    if (va > vb) return 1;
-    if (va < vb) return -1;
-  }
-  return 0;
-}
-
-function getRelation(candidateVersion: string, installedVersion: string): DriverRelation {
-  if (!installedVersion || installedVersion === '未知') return 'unknown';
-  const cmp = compareVersions(candidateVersion, installedVersion);
-  if (cmp > 0) return 'newer';
-  if (cmp < 0) return 'older';
-  return 'current';
-}
-
-function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
-}
-
-function parseLookupValues(xml: string): { id: string; parentId: string; name: string }[] {
-  const results: { id: string; parentId: string; name: string }[] = [];
-  const itemRegex = /<LookupValue([^>]*)>([\s\S]*?)<\/LookupValue>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = itemRegex.exec(xml)) !== null) {
-    const attrs = m[1] || '';
-    const inner = m[2] || '';
-    const parentMatch = attrs.match(/ParentID="([^"]*)"/i);
-    const nameMatch = inner.match(/<Name>([\s\S]*?)<\/Name>/i);
-    const valMatch = inner.match(/<Value>([\s\S]*?)<\/Value>/i);
-    if (nameMatch && valMatch) {
-      results.push({
-        id: valMatch[1].trim(),
-        parentId: parentMatch ? parentMatch[1].trim() : '',
-        name: decodeXmlEntities(nameMatch[1].trim()),
-      });
-    }
-  }
-  return results;
-}
-
-async function getNvidiaCatalogLists(): Promise<{
-  series: DriverSeriesOption[];
-  products: DriverProductOption[];
-}> {
-  if (nvidiaCatalogCache && Date.now() - nvidiaCatalogCache.fetchedAt < 30 * 60 * 1000) {
-    return {
-      series: nvidiaCatalogCache.series,
-      products: nvidiaCatalogCache.products,
-    };
-  }
-
-  const [seriesXml, productsXml] = await Promise.all([
-    httpGetText('https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=2', {}, 12000),
-    httpGetText('https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=3', {}, 15000),
-  ]);
-
-  const series = parseLookupValues(seriesXml)
-    .filter((s) => s.parentId === '1' || /GeForce|RTX|GTX|Titan/i.test(s.name))
-    .map((s) => ({ id: s.id, name: s.name }));
-
-  const products = parseLookupValues(productsXml).map((p) => ({
-    id: p.id,
-    parentId: p.parentId,
-    name: p.name,
-  }));
-
-  nvidiaCatalogCache = {
-    fetchedAt: Date.now(),
-    series,
-    products,
-  };
-
-  return { series, products };
-}
-
-function matchNvidiaProduct(
-  gpuName: string,
-  series: DriverSeriesOption[],
-  products: DriverProductOption[]
-): { seriesId: string; productId: string; matchedName: string } {
-  const cleanGpu = gpuName
-    .replace(/^NVIDIA\s+/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const isNotebook = /Laptop|Mobile|Max-Q/i.test(cleanGpu);
-  const seriesById = new Map(series.map((s) => [s.id, s]));
-
-  // Only inspect products belonging to GeForce series we fetched (or any known parentId)
-  const geForceSeriesIds = new Set(series.map((s) => s.id));
-  const candidateProducts = products.filter((p) => geForceSeriesIds.has(p.parentId));
-
-  const scoreProduct = (prod: DriverProductOption): number => {
-    const pName = prod.name.toLowerCase();
-    const gLower = cleanGpu.toLowerCase();
-    const gBase = gLower.replace(/\s*laptop\s*gpu/i, '').trim();
-    const parentSeries = seriesById.get(prod.parentId)?.name || '';
-    const parentNotebook = /Notebooks?/i.test(parentSeries);
-
-    let score = 0;
-    if (pName === gLower) score += 1000;
-    else if (pName === gBase) score += 700;
-    else if (pName.includes(gLower)) score += 500;
-    else if (gLower.includes(pName)) score += 450;
-    else if (pName.includes(gBase)) score += 350;
-
-    if (score === 0) return 0;
-    if (isNotebook === parentNotebook) score += 200;
-    return score;
-  };
-
-  let best: DriverProductOption | null = null;
-  let bestScore = 0;
-  for (const prod of candidateProducts) {
-    const s = scoreProduct(prod);
-    if (s > bestScore) {
-      bestScore = s;
-      best = prod;
-    }
-  }
-
-  if (best) {
-    return {
-      seriesId: best.parentId,
-      productId: best.id,
-      matchedName: best.name,
-    };
-  }
-
-  // Fallback to RTX 50 / 40 popular desktop model so user still gets a live list & can switch
-  const fallback =
-    candidateProducts.find((p) => /GeForce RTX 5080/i.test(p.name)) ||
-    candidateProducts.find((p) => /GeForce RTX 4070/i.test(p.name)) ||
-    candidateProducts[0];
-
-  return {
-    seriesId: fallback?.parentId || '131',
-    productId: fallback?.id || '1070',
-    matchedName: fallback?.name || cleanGpu,
-  };
-}
-
-function getNvidiaOsId(): string {
-  const parts = os.release().split('.');
-  const build = parseInt(parts[2] || '22621', 10);
-  return build >= 22000 ? '135' : '57'; // 135 = Windows 11, 57 = Windows 10 64-bit
-}
-
-interface NvidiaAjaxItem {
-  downloadInfo?: {
-    ID?: string;
-    Version?: string;
-    NameLocalized?: string;
-    Name?: string;
-    ReleaseDateTime?: string;
-    DownloadURL?: string;
-    DownloadURLFileSize?: string;
-    IsWHQL?: string;
-    IsCRD?: string;
-    DetailsURL?: string;
-  };
-}
-
-async function fetchNvidiaDrivers(
-  gpuName: string,
-  installedFriendlyVersion: string,
-  overrideSeriesId?: string,
-  overrideProductId?: string
-): Promise<DriverCatalogResult> {
-  const { series, products } = await getNvidiaCatalogLists();
-  const matched = matchNvidiaProduct(gpuName, series, products);
-  const psid = overrideSeriesId || matched.seriesId;
-  const pfid = overrideProductId || matched.productId;
-
-  const selectedProduct = products.find((p) => p.id === pfid && p.parentId === psid) || products.find((p) => p.id === pfid);
-  const osId = getNvidiaOsId();
-
-  const apiUrl =
-    `https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php` +
-    `?func=DriverManualLookup&psid=${encodeURIComponent(psid)}&pfid=${encodeURIComponent(pfid)}` +
-    `&osID=${osId}&languageCode=2052&beta=null&isWHQL=1&dltype=-1&dch=1&upCRD=null&qnf=0&ctk=null&sort1=1&numberOfResults=25`;
-
-  const rawJson = await httpGetText(apiUrl, {}, 15000);
-  const parsed = JSON.parse(rawJson) as { Success?: string; IDS?: NvidiaAjaxItem[] };
-
-  const drivers: DriverItem[] = (parsed.IDS || [])
-    .map((entry) => entry.downloadInfo)
-    .filter((info): info is NonNullable<typeof info> => Boolean(info && info.DownloadURL && info.Version))
-    .map((info) => {
-      const version = String(info.Version).trim();
-      const rawName = decodeURIComponent((info.NameLocalized || info.Name || 'GeForce 驱动程序').replace(/\+/g, ' '));
-      const isStudio = info.IsCRD === '1' || /Studio/i.test(rawName);
-      return {
-        id: `nv-${info.ID || version}-${isStudio ? 'sd' : 'grd'}`,
-        vendor: 'nvidia' as const,
-        version,
-        name: rawName,
-        channel: isStudio ? 'Studio' : 'Game Ready',
-        isWhql: info.IsWHQL === '1',
-        releaseDate: info.ReleaseDateTime || '未知',
-        fileSize: info.DownloadURLFileSize || '未知',
-        downloadUrl: info.DownloadURL!,
-        releaseNotesUrl: info.DetailsURL || undefined,
-        relation: getRelation(version, installedFriendlyVersion),
-      };
-    });
-
-  return {
-    vendor: 'nvidia',
-    matchedModelName: selectedProduct?.name || matched.matchedName,
-    matchedSeriesId: psid,
-    matchedProductId: pfid,
-    installedFriendlyVersion,
-    drivers,
-    seriesList: series,
-    productList: products.filter((p) => series.some((s) => s.id === p.parentId)),
-    officialPageUrl: 'https://www.nvidia.cn/geforce/drivers/',
-    source: 'live-api',
-  };
-}
-
-function getAmdCatalog(gpuName: string, installedFriendlyVersion: string): DriverCatalogResult {
-  const entries = [
-    {
-      version: '26.11.2',
-      date: '2026-11-12',
-      size: '1.64 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.11.2-win11-c.exe',
-      notes: '最新 WHQL 正式版，针对最新 3A 游戏优化与稳定性修复',
-    },
-    {
-      version: '26.10.1',
-      date: '2026-10-16',
-      size: '1.66 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.10.1-win11-c.exe',
-      notes: '十月 WHQL 正式版（经典稳定分支）',
-    },
-    {
-      version: '26.9.2',
-      date: '2026-09-22',
-      size: '1.62 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.9.2-win11-c.exe',
-      notes: '九月 WHQL 正式版，适合老游戏或需要版本回退时使用',
-    },
-    {
-      version: '26.8.1',
-      date: '2026-08-14',
-      size: '1.55 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.8.1-win11-c.exe',
-      notes: '八月 WHQL 正式版',
-    },
-    {
-      version: '26.7.1',
-      date: '2026-07-10',
-      size: '1.52 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.7.1-win11-c.exe',
-      notes: '七月 WHQL 正式版',
-    },
-    {
-      version: '26.3.1',
-      date: '2026-03-19',
-      size: '1.58 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.3.1-win11-c.exe',
-      notes: '三月 WHQL 正式版（广受好评的低延迟版本）',
-    },
-    {
-      version: '26.1.1',
-      date: '2026-01-15',
-      size: '1.57 GB',
-      url: 'https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.1.1-win11-c.exe',
-      notes: '年初 WHQL 基准版本',
-    },
-  ];
-
-  const drivers: DriverItem[] = entries.map((e) => ({
-    id: `amd-${e.version}`,
-    vendor: 'amd',
-    version: e.version,
-    name: `AMD Software: Adrenalin Edition ${e.version}`,
-    channel: 'Adrenalin WHQL',
-    isWhql: true,
-    releaseDate: e.date,
-    fileSize: e.size,
-    downloadUrl: e.url,
-    referer: 'https://www.amd.com/',
-    relation: getRelation(e.version, installedFriendlyVersion),
-    notes: e.notes,
-  }));
-
-  return {
-    vendor: 'amd',
-    matchedModelName: gpuName,
-    installedFriendlyVersion,
-    drivers,
-    officialPageUrl: 'https://www.amd.com/zh-hans/support/download/drivers.html',
-    source: 'verified-catalog',
-    warning: '已启用官方 CDN 直链目录（支持一键更新与历史版本回退；若遇特定 APU 专属包，也可一键前往 AMD 官网）。',
-  };
-}
-
-function getIntelCatalog(gpuName: string, installedFriendlyVersion: string): DriverCatalogResult {
-  const entries = [
-    {
-      version: '101.9175',
-      fullVersion: '32.0.101.9175',
-      date: '2026-10-28',
-      size: '980 MB',
-      url: 'https://downloadmirror.intel.com/932273/gfx_win_101.9175.exe',
-      notes: 'Intel Arc / Iris Xe / Core Ultra 最新显卡驱动（Game On 优化）',
-    },
-    {
-      version: '101.8826',
-      fullVersion: '32.0.101.8826',
-      date: '2026-08-19',
-      size: '955 MB',
-      url: 'https://downloadmirror.intel.com/921459/gfx_win_101.8826.exe',
-      notes: 'WHQL 认证稳定版本，适合日常及多屏办公游戏',
-    },
-    {
-      version: '101.8626',
-      fullVersion: '32.0.101.8626',
-      date: '2026-06-11',
-      size: '940 MB',
-      url: 'https://downloadmirror.intel.com/915256/gfx_win_101.8626.exe',
-      notes: 'WHQL 认证经典回退版本',
-    },
-  ];
-
-  const drivers: DriverItem[] = entries.map((e) => ({
-    id: `intel-${e.version}`,
-    vendor: 'intel',
-    version: e.fullVersion,
-    name: `Intel Arc & Iris Xe Graphics ${e.fullVersion}`,
-    channel: 'Intel Arc WHQL',
-    isWhql: true,
-    releaseDate: e.date,
-    fileSize: e.size,
-    downloadUrl: e.url,
-    referer: 'https://www.intel.com/',
-    relation: getRelation(e.version, installedFriendlyVersion),
-    notes: e.notes,
-  }));
-
-  return {
-    vendor: 'intel',
-    matchedModelName: gpuName,
-    installedFriendlyVersion,
-    drivers,
-    officialPageUrl: 'https://www.intel.cn/content/www/cn/zh/download/785597/intel-arc-iris-xe-graphics-windows.html',
-    source: 'verified-catalog',
-    warning: 'Intel 下载节点受 Akamai 防盗链策略影响时，若直接下载返回 403，可点击右上角「官方下载页」在系统浏览器下载。',
-  };
-}
-
+/**
+ * Driver lists come only from the vendors' live official sources. When a source cannot be read the
+ * list stays empty with the reason shown; there is deliberately no bundled offline catalog.
+ */
 export async function getDriverCatalog(params: {
   vendor: GpuVendor;
   gpuName: string;
   installedFriendlyVersion: string;
   seriesId?: string;
   productId?: string;
+  cpuName?: string;
 }): Promise<DriverCatalogResult> {
-  const { vendor, gpuName, installedFriendlyVersion, seriesId, productId } = params;
+  const { vendor, gpuName, installedFriendlyVersion } = params;
 
-  if (vendor === 'nvidia') {
-    try {
-      return await fetchNvidiaDrivers(gpuName, installedFriendlyVersion, seriesId, productId);
-    } catch (err) {
-      return {
-        vendor: 'nvidia',
-        matchedModelName: gpuName,
-        installedFriendlyVersion,
-        drivers: [],
-        officialPageUrl: 'https://www.nvidia.cn/geforce/drivers/',
-        source: 'live-api',
-        warning: `获取 NVIDIA 官方驱动列表失败: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
+  if (vendor !== 'nvidia' && vendor !== 'amd' && vendor !== 'intel') {
+    return {
+      vendor,
+      matchedModelName: gpuName,
+      installedFriendlyVersion,
+      drivers: [],
+      officialPageUrl: NVIDIA_OFFICIAL_PAGE,
+      source: 'official-site',
+      warning: '当前选择的是虚拟显示适配器，请选择 NVIDIA / AMD / Intel 物理显卡以管理官方驱动。',
+    };
   }
 
-  if (vendor === 'amd') {
-    return getAmdCatalog(gpuName, installedFriendlyVersion);
+  try {
+    if (vendor === 'nvidia') return await getNvidiaCatalog(params);
+    if (vendor === 'amd') return await getAmdCatalog(params);
+    return await getIntelCatalog(params);
+  } catch (err) {
+    const meta = VENDOR_SOURCES[vendor];
+    return {
+      vendor,
+      matchedModelName: gpuName,
+      installedFriendlyVersion,
+      drivers: [],
+      officialPageUrl: meta.officialPageUrl,
+      source: meta.source,
+      warning: `获取 ${meta.label} 官网驱动列表失败: ${err instanceof Error ? err.message : String(err)}。请点击「刷新驱动目录」重试，或前往「官方驱动官网」下载。`,
+    };
   }
+}
 
-  if (vendor === 'intel') {
-    return getIntelCatalog(gpuName, installedFriendlyVersion);
-  }
-
-  return {
-    vendor,
-    matchedModelName: gpuName,
-    installedFriendlyVersion,
-    drivers: [],
-    officialPageUrl: 'https://www.nvidia.cn/geforce/drivers/',
-    source: 'verified-catalog',
-    warning: '当前选择的是虚拟显示适配器，请选择 NVIDIA / AMD / Intel 物理显卡以管理官方驱动。',
+function buildDownloadHeaders(referer?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': DEFAULT_UA,
+    Accept: '*/*',
   };
+  if (referer) {
+    headers.Referer = referer;
+  }
+  return headers;
+}
+
+/**
+ * Request only the first byte of a download with exactly the headers startDownload sends,
+ * so catalog links can be verified without pulling the whole installer.
+ */
+export function probeDownloadUrl(
+  url: string,
+  referer?: string,
+  timeoutMs = 15000
+): Promise<{ status: number; finalUrl: string; totalBytes: number }> {
+  return new Promise((resolve, reject) => {
+    const request = (target: string, redirectsLeft: number) => {
+      const u = new URL(target);
+      const client = u.protocol === 'https:' ? https : http;
+      const req = client.request(
+        u,
+        {
+          method: 'GET',
+          headers: { ...buildDownloadHeaders(referer), Range: 'bytes=0-0' },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          res.resume();
+          if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+            request(new URL(res.headers.location, u).toString(), redirectsLeft - 1);
+            return;
+          }
+          const range = String(res.headers['content-range'] || '');
+          const totalBytes = parseInt(range.split('/')[1] || String(res.headers['content-length'] || '0'), 10) || 0;
+          resolve({ status, finalUrl: target, totalBytes });
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error(`Request timeout (${timeoutMs}ms)`)));
+      req.on('error', reject);
+      req.end();
+    };
+    request(url, 6);
+  });
 }
 
 export function startDownload(
@@ -588,13 +219,7 @@ export function startDownload(
       if (cancelled) return;
       const u = new URL(targetUrl);
       const client = u.protocol === 'https:' ? https : http;
-      const headers: Record<string, string> = {
-        'User-Agent': DEFAULT_UA,
-        Accept: '*/*',
-      };
-      if (params.referer) {
-        headers.Referer = params.referer;
-      }
+      const headers = buildDownloadHeaders(params.referer);
 
       const req = client.request(
         u,
@@ -614,7 +239,13 @@ export function startDownload(
 
           if (code < 200 || code >= 400) {
             res.resume();
-            finish('failed', `服务器返回 HTTP ${code}${code === 403 ? '（触发官方防盗链，请使用官网页面下载）' : ''}`);
+            const hint =
+              code === 403
+                ? '（被 CDN 防盗链拦截，可点击该版本右侧「浏览器下载」）'
+                : code === 567
+                  ? '（AMD CDN 对连续请求临时限流，稍等片刻重试或点击「浏览器下载」）'
+                  : '';
+            finish('failed', `服务器返回 HTTP ${code}${hint}`);
             return;
           }
 

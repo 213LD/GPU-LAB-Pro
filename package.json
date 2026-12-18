@@ -12,7 +12,8 @@
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",
     "pack:exe": "npm run build && electron-builder --win portable",
-    "verify:services": "npm run build:electron && node scripts/verify-services.mjs"
+    "verify:services": "npm run build:electron && node scripts/verify-services.mjs",
+    "verify:catalog": "npm run build:electron && electron scripts/verify-driver-catalog.mjs"
   },
   "build": {
     "appId": "com.gpulab.pro",
